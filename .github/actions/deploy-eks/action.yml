@@ -1,0 +1,130 @@
+name: Deploy no EKS
+description: Publica a oficina-api no cluster EKS, lendo segredos do AWS Secrets Manager.
+
+inputs:
+  namespace:
+    description: Namespace de destino (oficina-homologacao ou oficina-producao)
+    required: true
+  image:
+    description: Imagem publicada no GHCR (com tag do SHA)
+    required: true
+  cluster:
+    description: Nome do cluster EKS
+    required: true
+  region:
+    description: Região AWS
+    required: true
+  aws_access_key_id:
+    description: Credencial AWS (GitHub secret)
+    required: true
+  aws_secret_access_key:
+    description: Credencial AWS (GitHub secret)
+    required: true
+  aws_session_token:
+    description: Token de sessão AWS (necessário no AWS Academy)
+    required: false
+    default: ""
+  ghcr_user:
+    description: Usuário para puxar a imagem do GHCR
+    required: true
+  ghcr_token:
+    description: Token com permissão de leitura de pacotes no GHCR (GitHub secret)
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Configurar credenciais AWS
+      shell: bash
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.aws_access_key_id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.aws_secret_access_key }}
+        AWS_SESSION_TOKEN: ${{ inputs.aws_session_token }}
+        AWS_DEFAULT_REGION: ${{ inputs.region }}
+      run: |
+        if [ -n "$AWS_SESSION_TOKEN" ]; then
+          echo "::add-mask::$AWS_SESSION_TOKEN"
+        fi
+        aws sts get-caller-identity --query Arn --output text
+
+    - name: Conectar ao cluster EKS
+      shell: bash
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.aws_access_key_id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.aws_secret_access_key }}
+        AWS_SESSION_TOKEN: ${{ inputs.aws_session_token }}
+        AWS_DEFAULT_REGION: ${{ inputs.region }}
+      run: aws eks update-kubeconfig --name "${{ inputs.cluster }}" --region "${{ inputs.region }}"
+
+    - name: Namespace e segredos (lidos do Secrets Manager, sem gravar em arquivo)
+      shell: bash
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.aws_access_key_id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.aws_secret_access_key }}
+        AWS_SESSION_TOKEN: ${{ inputs.aws_session_token }}
+        AWS_DEFAULT_REGION: ${{ inputs.region }}
+        NS: ${{ inputs.namespace }}
+        GHCR_USER: ${{ inputs.ghcr_user }}
+        GHCR_TOKEN: ${{ inputs.ghcr_token }}
+      run: |
+        set -euo pipefail
+        kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+
+        DB_JSON=$(aws secretsmanager get-secret-value --secret-id oficina/db-credentials --query SecretString --output text)
+        DB_HOST=$(echo "$DB_JSON" | jq -r .host)
+        DB_PORT=$(echo "$DB_JSON" | jq -r .port)
+        DB_NAME=$(echo "$DB_JSON" | jq -r .dbname)
+        DB_USER=$(echo "$DB_JSON" | jq -r .username)
+        DB_PASS=$(echo "$DB_JSON" | jq -r .password)
+        JWT=$(aws secretsmanager get-secret-value --secret-id oficina/jwt-secret --query SecretString --output text)
+
+        for v in "$DB_PASS" "$JWT"; do echo "::add-mask::$v"; done
+
+        kubectl -n "$NS" create secret generic oficina-api-env \
+          --from-literal=SPRING_DATASOURCE_URL="jdbc:postgresql://${DB_HOST}:${DB_PORT}/${DB_NAME}?sslmode=require" \
+          --from-literal=SPRING_DATASOURCE_USERNAME="$DB_USER" \
+          --from-literal=SPRING_DATASOURCE_PASSWORD="$DB_PASS" \
+          --from-literal=JWT_SECRET="$JWT" \
+          --dry-run=client -o yaml | kubectl apply -f -
+
+        if [ -n "$GHCR_TOKEN" ]; then
+          echo "::add-mask::$GHCR_TOKEN"
+          kubectl -n "$NS" create secret docker-registry ghcr-pull \
+            --docker-server=ghcr.io --docker-username="$GHCR_USER" --docker-password="$GHCR_TOKEN" \
+            --dry-run=client -o yaml | kubectl apply -f -
+        fi
+
+    - name: Aplicar manifestos
+      shell: bash
+      env:
+        NS: ${{ inputs.namespace }}
+        IMAGE: ${{ inputs.image }}
+      run: |
+        set -euo pipefail
+        for f in k8s/eks/*.yaml; do
+          sed -e "s#NAMESPACE#${NS}#g" -e "s#IMAGE#${IMAGE}#g" "$f" | kubectl apply -f -
+        done
+        kubectl -n "$NS" rollout status deploy/oficina-api --timeout=300s
+
+    - name: Verificar saúde da aplicação
+      shell: bash
+      env:
+        NS: ${{ inputs.namespace }}
+      run: |
+        set -euo pipefail
+        kubectl -n "$NS" port-forward svc/oficina-api 8080:80 >/tmp/pf.log 2>&1 &
+        PF=$!
+        ok=0
+        for i in $(seq 1 30); do
+          if curl -fsS http://localhost:8080/actuator/health 2>/dev/null | grep -q '"status":"UP"'; then
+            ok=1; break
+          fi
+          sleep 5
+        done
+        kill $PF || true
+        if [ "$ok" -ne 1 ]; then
+          echo "Aplicação não ficou saudável"; kubectl -n "$NS" get pods; kubectl -n "$NS" logs deploy/oficina-api --tail=100 || true
+          exit 1
+        fi
+        echo "Aplicação saudável no namespace $NS"
